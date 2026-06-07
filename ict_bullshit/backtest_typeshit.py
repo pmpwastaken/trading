@@ -1,199 +1,231 @@
 import pandas as pd
 import numpy as np
+import yfinance as yf
 import talib
-from openbb import obb
 import warnings
 
 warnings.simplefilter(action='ignore', category=pd.errors.PerformanceWarning)
 
 def fetch_intraday_data():
-    print("📡 Downloading Maximum 1-Minute Intraday Data for QQQ (7 Days)...")
-    # YFinance restricts 1m data to the last 7 days.
-    df = obb.equity.price.historical(
-        symbol="QQQ",
-        provider="yfinance",
-        interval="1m",
-        limit=5000  # Will pull maximum available (approx 2700-3000 min)
-    ).to_df()
+    print("📡 Downloading 1m Data for NQ Futures (7 Days)...")
+    df = yf.download("NQ=F", interval="1m", period="7d", progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.columns = [col.lower() for col in df.columns]
+    return df.dropna()
 
-    print(f"✅ Downloaded {len(df)} minutes of market data.")
-    return df
-
-def apply_indicators(df):
-    print("🧮 Processing VWAP, Deviation Bands, Order Flow (CVD), and ATR...")
-
-    # VWAP & Bands
-    df['Typical_Price'] = (df['high'] + df['low'] + df['close']) / 3
-    df['Cumulative_Volume'] = df['volume'].cumsum()
-    df['Cumulative_PV'] = (df['Typical_Price'] * df['volume']).cumsum()
-    df['VWAP'] = df['Cumulative_PV'] / df['Cumulative_Volume']
-
-    df['VWAP_Std'] = df['Typical_Price'].rolling(window=50).std()
-    df['VWAP_Upper'] = df['VWAP'] + (df['VWAP_Std'] * 2)
-    df['VWAP_Lower'] = df['VWAP'] - (df['VWAP_Std'] * 2)
-
-    # Volatility
-    df['ATR'] = talib.ATR(df['high'], df['low'], df['close'], timeperiod=14)
-
-    # Order Flow (Cumulative Volume Delta)
+def prepare_data(df):
+    print("🧮 Calculating Base Order Flow (CVD) and Volatility (ATR)...")
     df['Price_Change'] = df['close'] - df['open']
+    # Delta Proxy: Positive volume on green candles, negative on red candles
     df['Delta'] = np.where(df['Price_Change'] > 0, df['volume'], np.where(df['Price_Change'] < 0, -df['volume'], 0))
     df['CVD'] = df['Delta'].cumsum()
-
-    # Dynamic Point of Control (POC)
-    # We round QQQ to the nearest $0.50 for volume profile bins
-    df['Price_Bin'] = np.round(df['close'] / 0.50) * 0.50
-
+    df['ATR'] = talib.ATR(df['high'], df['low'], df['close'], timeperiod=14)
     return df
 
-def run_backtest(df):
-    print("⏳ Simulating Intraday Trades...\n")
+def run_smc_backtest(df):
+    print("⏳ Executing Strictly-Causal SMC Engine (Zero Lookahead Bias)...")
 
-    initial_capital = 50000.0
-    capital = initial_capital
+    capital = 50000.0
+    initial_capital = capital
     risk_percent = 0.02
 
     position = None
-    entry_price = 0
-    sl = 0
-    tp = 0
-    shares = 0
-
+    entry_price = sl = tp = 0
+    contracts = 0
     trades = []
-    peak_capital = initial_capital
-    max_drawdown_pct = 0.0
 
-    # Start loop at index 50 to allow VWAP StdDev to warm up
-    for i in range(50, len(df)):
-        current = df.iloc[i]
-        prev = df.iloc[i-1]
-        timestamp = df.index[i].strftime('%Y-%m-%d %H:%M')
+    # State tracking variables
+    swing_lookback = 10
+    last_swing_high = last_swing_low = df['close'].iloc[0]
+    last_sh_idx = last_sl_idx = 0
 
-        # Max Drawdown Tracker
-        if capital > peak_capital:
-            peak_capital = capital
-        drawdown = (peak_capital - capital) / peak_capital
-        if drawdown > max_drawdown_pct:
-            max_drawdown_pct = drawdown
+    # FRVP and Institutional Leg Tracking
+    current_leg_dir = 0 # 1 for Bullish, -1 for Bearish
+    fib_62 = fib_79 = poc = vah = val = ob_level = 0
 
-        # Prevent Data Leakage: Calculate POC using ONLY data up to this exact minute
-        # To keep it fast, we look at the last 390 minutes (1 full trading day)
-        start_idx = max(0, i - 390)
-        recent_data = df.iloc[start_idx:i]
-        if len(recent_data) > 0:
-            poc = recent_data.groupby('Price_Bin')['volume'].sum().idxmax()
-        else:
-            poc = current['close']
+    # Fast array access
+    highs = df['high'].values
+    lows = df['low'].values
+    closes = df['close'].values
+    vols = df['volume'].values
+    cvds = df['CVD'].values
+    atrs = df['ATR'].values
 
-        close = current['close']
-        atr = current['ATR']
-        cvd_falling = current['CVD'] < prev['CVD']
-        cvd_rising = current['CVD'] > prev['CVD']
+    for i in range(swing_lookback * 2, len(df)):
+        # -----------------------------------------------------------
+        # 1. TRADE MANAGEMENT (Check Stops and Targets first)
+        # -----------------------------------------------------------
+        curr_high = highs[i]
+        curr_low = lows[i]
+        curr_close = closes[i]
+        timestamp = df.index[i]
 
-        # ---------------------------------------------------
-        # 1. MANAGE ACTIVE POSITIONS (Check SL / TP)
-        # ---------------------------------------------------
-        if position == "SHORT":
-            if current['high'] >= sl:  # Hit Stop Loss
-                loss_per_share = sl - entry_price # Positive number representing loss magnitude
-                total_loss = -(loss_per_share * shares)
-                capital += total_loss
-                trades.append({'Date': timestamp, 'Type': 'SHORT', 'Result': 'LOSS', 'PnL': total_loss})
+        if position == "LONG":
+            if curr_low <= sl:
+                loss = sl - entry_price
+                capital -= (loss * 20 * contracts)
+                trades.append({'Time': timestamp, 'Type': 'LONG', 'Result': 'LOSS', 'PnL': -(loss * 20 * contracts)})
                 position = None
-            elif current['low'] <= tp:  # Hit Take Profit
-                profit_per_share = entry_price - tp
-                total_profit = profit_per_share * shares
-                capital += total_profit
-                trades.append({'Date': timestamp, 'Type': 'SHORT', 'Result': 'WIN', 'PnL': total_profit})
+            elif curr_high >= tp:
+                profit = tp - entry_price
+                capital += (profit * 20 * contracts)
+                trades.append({'Time': timestamp, 'Type': 'LONG', 'Result': 'WIN', 'PnL': (profit * 20 * contracts)})
                 position = None
 
-        elif position == "LONG":
-            if current['low'] <= sl: # Hit Stop Loss
-                loss_per_share = entry_price - sl
-                total_loss = -(loss_per_share * shares)
-                capital += total_loss
-                trades.append({'Date': timestamp, 'Type': 'LONG', 'Result': 'LOSS', 'PnL': total_loss})
+        elif position == "SHORT":
+            if curr_high >= sl:
+                loss = entry_price - sl
+                capital -= (loss * 20 * contracts)
+                trades.append({'Time': timestamp, 'Type': 'SHORT', 'Result': 'LOSS', 'PnL': -(loss * 20 * contracts)})
                 position = None
-            elif current['high'] >= tp: # Hit Take Profit
-                profit_per_share = tp - entry_price
-                total_profit = profit_per_share * shares
-                capital += total_profit
-                trades.append({'Date': timestamp, 'Type': 'LONG', 'Result': 'WIN', 'PnL': total_profit})
+            elif curr_low <= tp:
+                profit = entry_price - tp
+                capital += (profit * 20 * contracts)
+                trades.append({'Time': timestamp, 'Type': 'SHORT', 'Result': 'WIN', 'PnL': (profit * 20 * contracts)})
                 position = None
 
-        # ---------------------------------------------------
-        # 2. LOOK FOR NEW ENTRIES (If flat)
-        # ---------------------------------------------------
-        if position is None and pd.notna(prev['VWAP_Upper']) and pd.notna(current['VWAP_Upper']):
-            # SIGNAL 1: Mean Reversion Short
-            if prev['close'] > prev['VWAP_Upper'] and close < current['VWAP_Upper'] and cvd_falling:
-                entry_price = close
-                sl = current['VWAP_Upper'] + atr
-                tp = current['VWAP'] # Target mean
+        # -----------------------------------------------------------
+        # 2. STRICTLY CAUSAL MARKET STRUCTURE UPDATES
+        # -----------------------------------------------------------
+        # Check if the bar 'swing_lookback' ago was a swing high/low
+        check_idx = i - swing_lookback
 
-                risk_per_share = sl - entry_price
-                if risk_per_share > 0:
-                    shares = int((capital * risk_percent) / risk_per_share)
-                    if shares > 0:
-                        position = "SHORT"
+        window_highs = highs[i - (swing_lookback * 2) : i + 1]
+        window_lows = lows[i - (swing_lookback * 2) : i + 1]
 
-            # SIGNAL 2: Pullback Long
-            near_poc = abs(close - poc) <= (atr * 1.5)
-            near_vwap = abs(close - current['VWAP']) <= (atr * 1.5)
+        is_swing_high = highs[check_idx] == np.max(window_highs)
+        is_swing_low = lows[check_idx] == np.min(window_lows)
 
-            if (near_poc or near_vwap) and close > prev['close'] and cvd_rising:
-                entry_price = close
-                sl = min(poc, current['VWAP']) - atr
-                tp = current['VWAP_Upper'] # Target upper band
+        new_leg_formed = False
 
-                risk_per_share = entry_price - sl
-                if risk_per_share > 0:
-                    shares = int((capital * risk_percent) / risk_per_share)
-                    if shares > 0:
+        if is_swing_high and highs[check_idx] != last_swing_high:
+            last_swing_high = highs[check_idx]
+            last_sh_idx = check_idx
+            # If we were in a bullish leg (Low to High), this caps it.
+            if last_sh_idx > last_sl_idx:
+                current_leg_dir = 1
+                new_leg_formed = True
+
+        if is_swing_low and lows[check_idx] != last_swing_low:
+            last_swing_low = lows[check_idx]
+            last_sl_idx = check_idx
+            # If we were in a bearish leg (High to Low), this caps it.
+            if last_sl_idx > last_sh_idx:
+                current_leg_dir = -1
+                new_leg_formed = True
+
+        # -----------------------------------------------------------
+        # 3. FIXED RANGE VOLUME PROFILE (FRVP) & FIBONACCI
+        # -----------------------------------------------------------
+        # Only recalculate heavy metrics when a new institutional leg is confirmed
+        if new_leg_formed:
+            start_idx = min(last_sh_idx, last_sl_idx)
+            end_idx = max(last_sh_idx, last_sl_idx)
+
+            if end_idx > start_idx:
+                leg_closes = closes[start_idx:end_idx]
+                leg_vols = vols[start_idx:end_idx]
+
+                # Dynamic Fibonacci
+                leg_range = last_swing_high - last_swing_low
+                if current_leg_dir == 1: # Bullish Leg -> We want to Buy the Pullback (Discount)
+                    fib_62 = last_swing_low + (leg_range * 0.382)
+                    fib_79 = last_swing_low + (leg_range * 0.214)
+                else: # Bearish Leg -> We want to Sell the Bounce (Premium)
+                    fib_62 = last_swing_high - (leg_range * 0.382)
+                    fib_79 = last_swing_high - (leg_range * 0.214)
+
+                # Approximate FRVP
+                price_bins = np.round(leg_closes / 0.5) * 0.5
+                profile = pd.Series(leg_vols).groupby(price_bins).sum()
+
+                if not profile.empty:
+                    poc = profile.idxmax()
+                    # Value Area (70% of volume)
+                    sorted_profile = profile.sort_values(ascending=False)
+                    total_vol = profile.sum()
+                    cum_vol = 0
+                    va_bins = []
+                    for price_level, vol in sorted_profile.items():
+                        va_bins.append(price_level)
+                        cum_vol += vol
+                        if cum_vol >= total_vol * 0.70:
+                            break
+                    vah = max(va_bins)
+                    val = min(va_bins)
+
+        # -----------------------------------------------------------
+        # 4. SNIPER ENTRY CONFLUENCE
+        # -----------------------------------------------------------
+        if position is None and poc != 0:
+
+            # CVD Divergence Check (Order Flow Proxy over last 5 mins)
+            cvd_trend = cvds[i] - cvds[i-5]
+            price_trend = closes[i] - closes[i-5]
+
+            bullish_cvd_div = cvd_trend > 0 and price_trend < 0
+            bearish_cvd_div = cvd_trend < 0 and price_trend > 0
+
+            # 🟢 LONG SETUP
+            if current_leg_dir == 1:
+                # Inside Discount Fib Zone
+                in_discount = fib_79 <= curr_close <= fib_62
+                # Touching Key FRVP Level (VAL or POC)
+                touching_level = abs(curr_close - val) <= atrs[i] or abs(curr_close - poc) <= atrs[i]
+
+                if in_discount and touching_level and bullish_cvd_div:
+                    entry_price = curr_close
+                    sl = last_swing_low - atrs[i] # Stop loss safely below the swing low
+                    tp = poc if curr_close < poc else last_swing_high # Target POC or high
+
+                    risk = entry_price - sl
+                    if risk > 0:
+                        contracts = max(1, int((capital * risk_percent) / (risk * 20)))
                         position = "LONG"
 
-    # ---------------------------------------------------
-    # 3. PRINT RESULTS
-    # ---------------------------------------------------
-    total_trades = len(trades)
+            # 🔴 SHORT SETUP
+            elif current_leg_dir == -1:
+                # Inside Premium Fib Zone
+                in_premium = fib_62 <= curr_close <= fib_79
+                # Touching Key FRVP Level (VAH or POC)
+                touching_level = abs(curr_close - vah) <= atrs[i] or abs(curr_close - poc) <= atrs[i]
+
+                if in_premium and touching_level and bearish_cvd_div:
+                    entry_price = curr_close
+                    sl = last_swing_high + atrs[i] # Stop loss safely above the swing high
+                    tp = poc if curr_close > poc else last_swing_low # Target POC or low
+
+                    risk = sl - entry_price
+                    if risk > 0:
+                        contracts = max(1, int((capital * risk_percent) / (risk * 20)))
+                        position = "SHORT"
+
+    # -----------------------------------------------------------
+    # 5. GENERATE REPORT
+    # -----------------------------------------------------------
+    total = len(trades)
     wins = len([t for t in trades if t['Result'] == 'WIN'])
     losses = len([t for t in trades if t['Result'] == 'LOSS'])
-    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
-
-    gross_profit = sum([t['PnL'] for t in trades if t['PnL'] > 0])
-    gross_loss = abs(sum([t['PnL'] for t in trades if t['PnL'] <= 0]))
-    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else float('inf')
-
-    avg_win = (gross_profit / wins) if wins > 0 else 0
-    avg_loss = (gross_loss / losses) if losses > 0 else 0
-
+    win_rate = (wins / total * 100) if total > 0 else 0
     net_profit = capital - initial_capital
-    total_return_pct = (net_profit / initial_capital) * 100
-
-    start_date = df.index[50].strftime('%Y-%m-%d')
-    end_date = df.index[-1].strftime('%Y-%m-%d')
 
     print("\n" + "="*60)
-    print("📈 BACKTEST REPORT: INTRADAY ORDER FLOW DASHBOARD")
+    print("📊 ALGORITHMIC SMC & ORDER FLOW BACKTEST REPORT")
     print("="*60)
-    print(f"Instrument:         QQQ (Nasdaq-100 ETF)")
-    print(f"Timeframe:          1-Minute Intraday (Tick approximated)")
-    print(f"Period Tested:      {start_date} to {end_date}")
-    print(f"Risk Params:        Max 2% Equity Per Trade")
+    print(f"Logic: True Causal Market Structure + FRVP + Fib + CVD Div")
     print("-" * 60)
-    print(f"Starting Capital:   ${initial_capital:,.2f}")
-    print(f"Ending Capital:     ${capital:,.2f}")
-    print(f"Net Profit:         ${net_profit:,.2f} ({total_return_pct:,.2f}%)")
-    print(f"Max Drawdown:       -{max_drawdown_pct*100:,.2f}%")
-    print("-" * 60)
-    print(f"Total Trades:       {total_trades}")
+    print(f"Total Trades Taken: {total}")
     print(f"Win Rate:           {win_rate:.2f}%  (Wins: {wins} | Losses: {losses})")
-    print(f"Profit Factor:      {profit_factor:.2f}")
-    print(f"Average Win:        ${avg_win:,.2f}")
-    print(f"Average Loss:       -${avg_loss:,.2f}")
+    print(f"Net Profit:         ${net_profit:,.2f}")
+    print(f"Ending Capital:     ${capital:,.2f}")
     print("="*60 + "\n")
+
+    if total == 0:
+        print("⚠️ Note: Institutional confluence criteria is extremely strict.")
+        print("Waiting for Fib + FRVP + Orderflow simultaneously yields very few entries.")
 
 if __name__ == "__main__":
     data = fetch_intraday_data()
-    data = apply_indicators(data)
-    run_backtest(data)
+    data = prepare_data(data)
+    run_smc_backtest(data)
